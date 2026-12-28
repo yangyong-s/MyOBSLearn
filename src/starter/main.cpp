@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <utility>
 
 namespace {
@@ -69,12 +70,91 @@ int microphonePeak(const QByteArray &pcm)
 constexpr int programWidth = 1280;
 constexpr int programHeight = 720;
 constexpr int programFps = 30;
+constexpr int scoreboardX = 24;
+constexpr int scoreboardY = 24;
+constexpr int scoreboardWidth = 290;
+constexpr int scoreboardHeight = 64;
+
+struct Scoreboard {
+	QMutex mutex;
+	QImage pending;
+	gs_texture_t *texture = nullptr;
+
+	void setScore(int score)
+	{
+		// Qt 界面线程准备文字，OBS 图形线程负责上传和绘制纹理。
+		QImage image(scoreboardWidth, scoreboardHeight, QImage::Format_RGBA8888);
+		image.fill(QColor("#142438"));
+		{
+			QPainter painter(&image);
+			painter.fillRect(0, 0, 6, scoreboardHeight, QColor("#43cfaa"));
+			painter.setPen(Qt::white);
+			auto font = painter.font();
+			font.setPixelSize(22);
+			font.setBold(true);
+			painter.setFont(font);
+			painter.drawText(QRect(18, 0, 78, scoreboardHeight), Qt::AlignVCenter, QStringLiteral("SCORE"));
+			font.setPixelSize(30);
+			painter.setFont(font);
+			painter.drawText(QRect(100, 0, 174, scoreboardHeight), Qt::AlignRight | Qt::AlignVCenter,
+			                 QString::number(score));
+		}
+		QMutexLocker lock(&mutex);
+		pending = std::move(image);
+	}
+
+	static void render(void *context, gs_effect_t *)
+	{
+		auto &board = *static_cast<Scoreboard *>(context);
+		QImage image;
+		{
+			QMutexLocker lock(&board.mutex);
+			image.swap(board.pending);
+		}
+		if (!image.isNull()) {
+			if (!board.texture) {
+				board.texture = gs_texture_create(scoreboardWidth, scoreboardHeight, GS_RGBA, 1, nullptr, GS_DYNAMIC);
+			}
+			if (board.texture) {
+				gs_texture_set_image(board.texture, image.constBits(), uint32_t(image.bytesPerLine()), false);
+			}
+		}
+		if (board.texture) {
+			auto *effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+			while (gs_effect_loop(effect, "Draw")) {
+				obs_source_draw(board.texture, 0, 0, scoreboardWidth, scoreboardHeight, false);
+			}
+		}
+	}
+
+	static void registerSource()
+	{
+		obs_source_info info{};
+		info.id = "starter_scoreboard";
+		info.type = OBS_SOURCE_TYPE_INPUT;
+		info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_CUSTOM_DRAW;
+		info.get_name = [](void *) { return "Starter Scoreboard"; };
+		info.create = [](obs_data_t *, obs_source_t *) -> void * { return new Scoreboard; };
+		info.destroy = [](void *context) {
+			auto *board = static_cast<Scoreboard *>(context);
+			obs_enter_graphics();
+			gs_texture_destroy(board->texture);
+			obs_leave_graphics();
+			delete board;
+		};
+		info.get_width = [](void *) { return uint32_t(scoreboardWidth); };
+		info.get_height = [](void *) { return uint32_t(scoreboardHeight); };
+		info.video_render = render;
+		obs_register_source(&info);
+	}
+};
 
 class ProgramOutput final {
 public:
 	bool start();
 	~ProgramOutput();
 	void submit(const QImage &image);
+	void setScore(int score);
 	QImage takeFrame();
 
 private:
@@ -83,6 +163,7 @@ private:
 	bool started = false;
 	bool watching = false;
 	OBSSourceAutoRelease source;
+	OBSSourceAutoRelease scoreboard;
 	OBSSceneAutoRelease scene;
 	QMutex mutex;
 	QImage latest;
@@ -144,6 +225,20 @@ bool ProgramOutput::start()
 	obs_sceneitem_set_bounds_type(item, OBS_BOUNDS_SCALE_INNER);
 	// 把缩放后的相机画面放在边界框中央。
 	obs_sceneitem_set_bounds_alignment(item, OBS_ALIGN_CENTER);
+
+	// 后加入的同步源在相机图层上方，OBS 每次合成时调用它的 video_render。
+	Scoreboard::registerSource();
+	scoreboard = obs_source_create_private("starter_scoreboard", "Scoreboard", nullptr);
+	auto *scoreItem = scoreboard ? obs_scene_add(scene, scoreboard) : nullptr;
+	if (!scoreItem) {
+		qCritical("OBS scoreboard creation failed");
+		return false;
+	}
+	vec2 position;
+	vec2_set(&position, scoreboardX, scoreboardY);
+	obs_sceneitem_set_pos(scoreItem, &position);
+	setScore(0);
+
 	// 把整个场景接到主输出的 0 号通道，让 OBS 合成节目画面（PGM）。
 	obs_set_output_source(0, obs_scene_get_source(scene));
 
@@ -170,9 +265,16 @@ ProgramOutput::~ProgramOutput()
 		obs_set_output_source(0, nullptr);
 	}
 	scene = nullptr;
+	scoreboard = nullptr;
 	source = nullptr;
 	obs_wait_for_destroy_queue();
 	obs_shutdown();
+}
+
+void ProgramOutput::setScore(int score)
+{
+	auto *board = static_cast<Scoreboard *>(obs_obj_get_data(scoreboard.Get()));
+	board->setScore(score);
 }
 
 void ProgramOutput::submit(const QImage &image)
@@ -220,24 +322,41 @@ int checkObs()
 	// 用一张竖向测试图验证送帧、OBS 场景缩放和节目回调，无需开启摄像头。
 	QImage input(240, 320, QImage::Format_RGBA8888);
 	input.fill(Qt::green);
-	QElapsedTimer timeout;
-	timeout.start();
-	while (timeout.elapsed() < 3000) {
-		output.submit(input);
-		QThread::msleep(1000 / programFps);
-		const auto frame = output.takeFrame();
-		if (frame.isNull()) {
-			continue;
+	const QRect scoreArea(scoreboardX, scoreboardY, scoreboardWidth, scoreboardHeight);
+	auto waitForScore = [&](const auto &matches) -> QImage {
+		QElapsedTimer timeout;
+		timeout.start();
+		while (timeout.elapsed() < 3000) {
+			output.submit(input);
+			QThread::msleep(1000 / programFps);
+			const auto frame = output.takeFrame();
+			if (frame.isNull()) {
+				continue;
+			}
+			const auto center = frame.pixelColor(programWidth / 2, programHeight / 2);
+			const auto edge = frame.pixelColor(0, programHeight / 2);
+			const auto accent = frame.pixelColor(scoreboardX + 2, scoreboardY + 16);
+			if (center.green() > 200 && center.red() < 30 && center.blue() < 30 && edge.green() < 30 &&
+			    accent.green() > 150 && accent.blue() > 100) {
+				auto board = frame.copy(scoreArea);
+				if (matches(board)) {
+					return board;
+				}
+			}
 		}
-		const auto center = frame.pixelColor(programWidth / 2, programHeight / 2);
-		const auto edge = frame.pixelColor(0, programHeight / 2);
-		if (center.green() > 200 && center.red() < 30 && center.blue() < 30 && edge.green() < 30) {
-			qInfo("OBS %s ready (Metal 1280x720 @ 30 fps, 48 kHz stereo); program video verified",
-			      obs_get_version_string());
+		return {};
+	};
+	const auto initial = waitForScore([](const QImage &) { return true; });
+	if (!initial.isNull()) {
+		output.setScore(1);
+		const auto updated = waitForScore([&](const QImage &board) { return board != initial; });
+		output.setScore(0);
+		if (!updated.isNull() && !waitForScore([&](const QImage &board) { return board == initial; }).isNull()) {
+			qInfo("OBS %s ready; program video and scoreboard verified", obs_get_version_string());
 			return 0;
 		}
 	}
-	qCritical("OBS program video check failed");
+	qCritical("OBS program video or scoreboard check failed");
 	return 1;
 }
 
@@ -245,16 +364,16 @@ int checkObs()
 
 int main(int argc, char **argv)
 {
-	if (argc == 2 && std::strcmp(argv[1], "--check-obs") == 0) {
-		QCoreApplication app(argc, argv);
+	QCoreApplication::addLibraryPath(QStringLiteral(QT_ROOT "/plugins"));
+	const bool check = argc == 2 && std::strcmp(argv[1], "--check-obs") == 0;
+	QApplication app(argc, argv);
+	if (check) {
 		return checkObs();
 	}
 
-	QCoreApplication::addLibraryPath(QStringLiteral(QT_ROOT "/plugins"));
-	QApplication app(argc, argv);
-
 	ProgramOutput program;
 	const bool obsReady = program.start();
+	int score = 0;
 	QWidget window;
 	window.setWindowTitle(QStringLiteral("摄像头与 OBS 输出练习"));
 	window.resize(1100, 460);
@@ -281,6 +400,30 @@ int main(int argc, char **argv)
 	buttons->addWidget(camera);
 	buttons->addWidget(microphone);
 	layout->addLayout(buttons);
+
+	auto *scoreButtons = new QHBoxLayout;
+	auto *increment = new QPushButton(QStringLiteral("加分"));
+	auto *decrement = new QPushButton(QStringLiteral("减分"));
+	auto *reset = new QPushButton(QStringLiteral("重置比分"));
+	for (auto *button : {increment, decrement, reset}) {
+		scoreButtons->addWidget(button);
+		button->setEnabled(obsReady);
+	}
+	layout->addLayout(scoreButtons);
+	QObject::connect(increment, &QPushButton::clicked, &window, [&] {
+		if (score < std::numeric_limits<int>::max()) {
+			program.setScore(++score);
+		}
+	});
+	QObject::connect(decrement, &QPushButton::clicked, &window, [&] {
+		if (score > 0) {
+			program.setScore(--score);
+		}
+	});
+	QObject::connect(reset, &QPushButton::clicked, &window, [&] {
+		score = 0;
+		program.setScore(score);
+	});
 
 	auto *meter = new QProgressBar;
 	meter->setRange(0, 100);

@@ -10,9 +10,11 @@
 
 点击「开启摄像头」后，左侧 CAM 显示 Qt 采集的相机画面，右侧 PGM 显示 OBS 场景合成后的 1280×720 节目输出。两边都保持原始画面比例。摄像头和麦克风可以独立开启和关闭，首次使用请允许 macOS 访问设备。麦克风采集 48 kHz 单声道 Float PCM，界面显示每批采样的峰值。
 
+用「加分」「减分」「重置比分」控制右侧 PGM 左上角的比分牌，最低为 0。比分牌作为独立的 OBS 同步视频源，通过 `video_render` 叠加到节目画面。相机关着时也可以练习计分。
+
 从 [Devices.cpp](src/capture/Devices.cpp) 的 `QVideoSink::videoFrameChanged` 和 `QIODevice::readyRead` 可以看到设备数据如何进入 [采集练习入口](src/starter/main.cpp)。相机帧一路进入左侧预览，一路通过 `obs_source_output_video` 送进 OBS 异步源。右侧通过 `obs_add_raw_video_callback` 接收节目帧。
 
-CMake 已为 `ObsCaptureStarter` 配好同一套 Studio Debug 的 OBS 头文件、libobs、运行搜索路径与 Metal 模块位置。下面的命令会检查 OBS 初始化，并用测试图验证节目输出，无需开启摄像头。
+CMake 已为 `ObsCaptureStarter` 配好同一套 Studio Debug 的 OBS 头文件、libobs、运行搜索路径与 Metal 模块位置。下面的命令会检查 OBS 初始化，并用测试图验证节目输出和比分牌更新，无需开启摄像头。
 
 ```sh
 build/ObsCaptureStarter.app/Contents/MacOS/ObsCaptureStarter --check-obs
