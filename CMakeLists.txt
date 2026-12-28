@@ -75,7 +75,7 @@ qt_add_resources(ObsLearningLab "examples" PREFIX "/" BASE "src" FILES
 target_link_libraries(ObsLearningLab PRIVATE "${frameworks}/libswscale.dylib" "${frameworks}/libavutil.dylib")
 target_compile_definitions(ObsLearningLab PRIVATE REPO_ROOT="${repo}" LAB_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
 
-# 采集练习复用 Devices，OBS 只为后续练习链接，当前由 --check-obs 验证运行环境。
+# 采集练习复用 Devices，并通过 libobs 输出节目画面。
 qt_add_executable(
   ObsCaptureStarter
   MACOSX_BUNDLE

@@ -1,6 +1,6 @@
 # OBS Learning Lab · 一台摄像头的 23 个实验
 
-## 当前练习 · 摄像头回调与麦克风
+## 当前练习 · 摄像头、OBS 节目输出与麦克风
 
 ```sh
 ./src/starter/build.sh
@@ -8,11 +8,11 @@
 
 脚本编译成功后会自动打开 `build/ObsCaptureStarter.app`。脚本可从任意工作目录调用，额外的 `-D` 参数会传给 CMake，例如 `-Drepo=/主工程路径 -Dobs_build=/OBS构建路径`。
 
-在窗口里分别点击「开启摄像头」和「开启麦克风」。首次使用请允许 macOS 访问设备。视频预览保持原始画面比例，麦克风采集 48 kHz 单声道 Float PCM，界面显示每批采样的峰值。两个设备可以独立开启和关闭。
+点击「开启摄像头」后，左侧 CAM 显示 Qt 采集的相机画面，右侧 PGM 显示 OBS 场景合成后的 1280×720 节目输出。两边都保持原始画面比例。摄像头和麦克风可以独立开启和关闭，首次使用请允许 macOS 访问设备。麦克风采集 48 kHz 单声道 Float PCM，界面显示每批采样的峰值。
 
-从 [Devices.cpp](src/capture/Devices.cpp) 的 `QVideoSink::videoFrameChanged` 和 `QIODevice::readyRead` 看设备数据怎么回来，再到 [采集练习入口](src/starter/main.cpp) 找 `Devices::video`、`Devices::audio`，这两处接收回调并更新界面。后面可以从这里接入你自己的 OBS 异步源。
+从 [Devices.cpp](src/capture/Devices.cpp) 的 `QVideoSink::videoFrameChanged` 和 `QIODevice::readyRead` 可以看到设备数据如何进入 [采集练习入口](src/starter/main.cpp)。相机帧一路进入左侧预览，一路通过 `obs_source_output_video` 送进 OBS 异步源。右侧通过 `obs_add_raw_video_callback` 接收节目帧。
 
-CMake 已为 `ObsCaptureStarter` 配好同一套 Studio Debug 的 OBS 头文件、libobs、运行搜索路径与 Metal 模块位置。直接打开 App 时走 Qt 采集和预览。需要验证 OBS 环境时，运行下面的命令检查 libobs、Metal 和混音器初始化，检查结束后退出。
+CMake 已为 `ObsCaptureStarter` 配好同一套 Studio Debug 的 OBS 头文件、libobs、运行搜索路径与 Metal 模块位置。下面的命令会检查 OBS 初始化，并用测试图验证节目输出，无需开启摄像头。
 
 ```sh
 build/ObsCaptureStarter.app/Contents/MacOS/ObsCaptureStarter --check-obs
